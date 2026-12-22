@@ -2,6 +2,7 @@
 #define GATT_PROFILE_H_
 
 #include <zephyr/bluetooth/uuid.h>
+#include <zephyr/sys/atomic.h>
 
 /*
  * btleplug Test GATT Profile
@@ -31,6 +32,10 @@
     BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x00000205, 0xb5a3, 0xf393, 0xe0a9, 0xe50e24dcca9e))
 #define BT_UUID_LONG_VALUE \
     BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x00000206, 0xb5a3, 0xf393, 0xe0a9, 0xe50e24dcca9e))
+#define BT_UUID_ERROR_CHAR \
+    BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x00000207, 0xb5a3, 0xf393, 0xe0a9, 0xe50e24dcca9e))
+#define BT_UUID_WRITE_LOG_CHAR \
+    BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x00000208, 0xb5a3, 0xf393, 0xe0a9, 0xe50e24dcca9e))
 
 /* --- Notification Test Service (0x00000003-...) --- */
 #define BT_UUID_NOTIFY_SERVICE \
@@ -41,6 +46,8 @@
     BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x00000302, 0xb5a3, 0xf393, 0xe0a9, 0xe50e24dcca9e))
 #define BT_UUID_CONFIGURABLE_NOTIFY \
     BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x00000303, 0xb5a3, 0xf393, 0xe0a9, 0xe50e24dcca9e))
+#define BT_UUID_REFUSED_NOTIFY_CHAR \
+    BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x00000304, 0xb5a3, 0xf393, 0xe0a9, 0xe50e24dcca9e))
 
 /* --- Descriptor Test Service (0x00000004-...) --- */
 #define BT_UUID_DESCRIPTOR_SERVICE \
@@ -51,6 +58,12 @@
     BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x000004A1, 0xb5a3, 0xf393, 0xe0a9, 0xe50e24dcca9e))
 #define BT_UUID_RW_DESCRIPTOR \
     BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x000004A2, 0xb5a3, 0xf393, 0xe0a9, 0xe50e24dcca9e))
+
+/* --- Included Secondary Service (0x00000005-...) --- */
+#define BT_UUID_INCLUDED_SERVICE \
+    BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x00000005, 0xb5a3, 0xf393, 0xe0a9, 0xe50e24dcca9e))
+#define BT_UUID_INCLUDED_CHAR \
+    BT_UUID_DECLARE_128(BT_UUID_128_ENCODE(0x00000501, 0xb5a3, 0xf393, 0xe0a9, 0xe50e24dcca9e))
 
 /* --- Control Point Opcodes --- */
 #define CMD_START_NOTIFICATIONS  0x01
@@ -65,6 +78,15 @@
 #define LONG_VALUE_SIZE          512
 #define MANUFACTURER_COMPANY_ID  0xFFFF
 #define NOTIFICATION_INTERVAL_MS 1000
+
+/* Max configurable notification payload: CONFIG_BT_L2CAP_TX_MTU minus the
+ * 3-byte ATT header (opcode + handle), i.e. the largest ATT_HANDLE_VALUE_NTF
+ * payload at the firmware's maximum ATT MTU (247). Payloads longer than the
+ * negotiated MTU - 3 make bt_gatt_notify fail. */
+#define NOTIFY_PAYLOAD_MAX_LEN (CONFIG_BT_L2CAP_TX_MTU - 3)
+
+/* Application error (0x80-0x9F); auth/encryption errors would trigger pairing. */
+#define ERROR_CHAR_ATT_ERROR 0x80
 
 /* --- Shared State --- */
 
@@ -81,10 +103,18 @@ struct peripheral_state {
     uint16_t long_value_len;
     uint8_t write_with_resp_value[256];
     uint16_t write_with_resp_len;
-    uint8_t notify_payload[20];
+    uint8_t notify_payload[NOTIFY_PAYLOAD_MAX_LEN];
     uint16_t notify_payload_len;
     uint8_t rw_descriptor_value[256];
     uint16_t rw_descriptor_len;
+    /* Write-without-response ordering log (#464); see WRITE_LOG_CHAR. */
+    uint16_t wwr_count;
+    uint8_t wwr_last_seq;
+    uint8_t wwr_out_of_order;
+    /* #483: set by CMD_CHANGE_ADVERTISEMENTS, read by restart_adv_work_handler
+     * (system workqueue) and written from the BT RX workqueue (Control Point
+     * write, connected()), hence atomic_t rather than a plain bool. */
+    atomic_t alt_adv_pending;
 };
 
 extern struct peripheral_state g_state;

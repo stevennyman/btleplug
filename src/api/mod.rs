@@ -33,8 +33,9 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "serde")]
 use serde_cr as serde;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     fmt::{self, Debug, Display, Formatter},
+    hash::Hash,
     pin::Pin,
     time::Duration,
 };
@@ -151,11 +152,11 @@ pub struct PairingRequest {
 }
 
 /// How a pairing ceremony ultimately concluded, reported via [`PairingEvent::Outcome`] once the
-/// underlying OS pairing call returns. This is the terminal counterpart to [`PairingRequest`]:
-/// a request may be followed by zero, one, or several more requests (multi-step ceremonies), but
-/// is always followed by exactly one outcome for a given [`PairingRequestId`], whether or not
-/// [`Peripheral::respond_to_pairing_request`] was ever called for it (e.g. the OS can time out or
-/// cancel a ceremony on its own).
+/// underlying OS pairing call returns. This is the terminal counterpart to the pairing ceremony,
+/// not to each individual [`PairingRequest`]. A ceremony may contain several sequential requests;
+/// each request is completed by [`Peripheral::respond_to_pairing_request`], and the single outcome
+/// is correlated with the most recent request. If the application does not respond, the outcome
+/// still reports when the OS times out or cancels the ceremony.
 ///
 /// This is currently only emitted on Windows, mirroring [`PairingRequestKind`].
 #[cfg_attr(
@@ -198,8 +199,8 @@ pub enum PairingOutcome {
 pub enum PairingEvent {
     /// The OS needs the application to confirm a PIN or otherwise acknowledge a pairing step.
     Request(PairingRequest),
-    /// A pairing ceremony has concluded. `id` matches the [`PairingRequest::id`] of the request
-    /// (or most recent request, for multi-step ceremonies) that this outcome corresponds to.
+    /// A pairing ceremony has concluded. For a multi-step ceremony, `id` matches the most recent
+    /// [`PairingRequest::id`]; it is not emitted separately for every preceding request.
     Outcome {
         /// Identifies which pairing ceremony this outcome belongs to.
         id: PairingRequestId,
@@ -320,6 +321,9 @@ pub struct PeripheralProperties {
     pub local_name: Option<String>,
     /// The advertisement name. May be different than local_name.
     pub advertisement_name: Option<String>,
+    /// The GAP appearance reported by this peripheral.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub appearance: Option<u16>,
     /// The transmission power level for the device
     pub tx_power_level: Option<i16>,
     /// The most recent Received Signal Strength Indicator for the device
@@ -332,8 +336,6 @@ pub struct PeripheralProperties {
     pub service_data: HashMap<Uuid, Vec<u8>>,
     /// Advertised services for this device
     pub services: Vec<Uuid>,
-    // Advertised appearance value for the device. Not populated on CoreBluetooth.
-    pub appearance: Option<u16>,
     // Class of device. Only populated on bluez.
     pub class: Option<u32>,
 }
@@ -349,6 +351,75 @@ pub struct ScanFilter {
     /// If the filter contains at least one service UUID, only devices supporting at least one of
     /// the given services will be available.
     pub services: Vec<Uuid>,
+}
+
+/// Selects peripherals for [`Central::retrieve_peripherals`].
+///
+/// `None` leaves a selector unspecified; an explicitly empty selector matches nothing. Values
+/// within a selector are OR'ed, while the identifier and service selectors are combined as a
+/// union. Returned peripherals retain backend order and are deduplicated by identifier.
+#[derive(Clone, Debug, Eq, PartialEq, Default)]
+pub struct RetrievePeripheralsOptions {
+    /// Known peripheral identifiers to retrieve.
+    pub identifiers: Option<Vec<PeripheralId>>,
+    /// Service UUIDs used to retrieve connected peripherals.
+    pub services: Option<Vec<Uuid>>,
+}
+
+/// Returns whether a candidate identifier is included in an identifier selector.
+#[allow(dead_code)] // Used by platform-gated backend implementations.
+pub(crate) fn matches_identifier<T: Eq>(candidate: &T, requested: &[T]) -> bool {
+    requested.iter().any(|requested| requested == candidate)
+}
+
+/// Returns whether a candidate service set contains one of the requested services.
+#[allow(dead_code)] // Used by platform-gated backend implementations.
+pub(crate) fn matches_service(candidate_services: &[Uuid], requested: &[Uuid]) -> bool {
+    requested
+        .iter()
+        .any(|requested| candidate_services.contains(requested))
+}
+
+/// Returns whether a candidate matches either supplied selector.
+///
+/// A selector is considered supplied even when empty; in that case it matches nothing.
+#[allow(dead_code)] // Used by platform-gated backend implementations.
+pub(crate) fn matches_retrieval_selectors(
+    candidate_id: &PeripheralId,
+    candidate_services: &[Uuid],
+    options: &RetrievePeripheralsOptions,
+) -> bool {
+    let id_match = options
+        .identifiers
+        .as_deref()
+        .is_some_and(|requested| matches_identifier(candidate_id, requested));
+    let service_match = options
+        .services
+        .as_deref()
+        .is_some_and(|requested| matches_service(candidate_services, requested));
+
+    if options.identifiers.is_none() && options.services.is_none() {
+        true
+    } else {
+        id_match || service_match
+    }
+}
+
+/// Merges retrieved peripherals while preserving the first occurrence of each identifier.
+#[allow(dead_code)] // Used by platform-gated backend implementations.
+pub(crate) fn merge_retrieved_peripherals<P, K, F>(
+    peripherals: impl IntoIterator<Item = P>,
+    id: F,
+) -> Vec<P>
+where
+    K: Eq + Hash,
+    F: Fn(&P) -> K,
+{
+    let mut seen = HashSet::new();
+    peripherals
+        .into_iter()
+        .filter(|peripheral| seen.insert(id(peripheral)))
+        .collect()
 }
 
 /// Current BLE connection parameters as reported by the OS.
@@ -397,8 +468,13 @@ pub trait Peripheral: Send + Sync + Clone + Debug {
     /// Returns the currently negotiated mtu size
     fn mtu(&self) -> u16;
 
-    /// Returns the set of properties associated with the peripheral. These may be updated over time
-    /// as additional advertising reports are received.
+    /// Returns the properties currently known for the peripheral.
+    ///
+    /// `Ok(Some(_))` contains a snapshot of the properties available to the backend. The snapshot
+    /// may be updated as additional advertising reports are received, and individual fields may be
+    /// unavailable (`None`) when the peripheral has not advertised them or the platform does not
+    /// expose them. `Ok(None)` means that the backend has no properties snapshot available yet;
+    /// callers should handle this case rather than assuming that properties are always available.
     async fn properties(&self) -> Result<Option<PeripheralProperties>>;
 
     /// The set of services we've discovered for this device. This will be empty until
@@ -434,6 +510,11 @@ pub trait Peripheral: Send + Sync + Clone + Debug {
     async fn disconnect(&self) -> Result<()>;
 
     /// Discovers all services for the device, including their characteristics.
+    ///
+    /// Callers must call this again after reconnecting to a peripheral or whenever the
+    /// peripheral's GATT database changes (for example after a firmware update or mode switch),
+    /// because cached GATT handles and backend object paths from an earlier connection can become
+    /// stale.
     async fn discover_services(&self) -> Result<()>;
 
     /// Like [`discover_services`](Peripheral::discover_services), but returns
@@ -462,12 +543,16 @@ pub trait Peripheral: Send + Sync + Clone + Debug {
     async fn subscribe(&self, characteristic: &Characteristic) -> Result<()>;
 
     /// Disables either notify or indicate (depending on support) for the specified characteristic.
+    /// Unsubscribing a characteristic that is not currently subscribed is not an error.
     async fn unsubscribe(&self, characteristic: &Characteristic) -> Result<()>;
 
     /// Returns a stream of notifications for characteristic value updates. The stream will receive
     /// a notification when a value notification or indication is received from the device.
     /// The stream will remain valid across connections and can be queried before any connection
     /// is made.
+    ///
+    /// Delivery is backed by bounded internal queues, so slow consumers may drop notifications if
+    /// incoming updates outpace consumption.
     async fn notifications(&self) -> Result<Pin<Box<dyn Stream<Item = ValueNotification> + Send>>>;
 
     /// Write some data to the descriptor. Returns an error if the write couldn't be sent or (in
@@ -631,6 +716,22 @@ pub trait Central: Send + Sync + Clone {
     /// may contain peripherals that are no longer available.
     async fn peripherals(&self) -> Result<Vec<Self::Peripheral>>;
 
+    /// Retrieves peripherals from the backend's connected-device or known-device source.
+    ///
+    /// Selectors are combined as a union: a peripheral is returned when its identifier matches
+    /// any requested identifier or its backend-reported services contain any requested service.
+    /// Results are in backend order and deduplicated by [`Peripheral::id`]. An explicitly empty
+    /// selector matches nothing. Backends without a retrieval source return
+    /// [`Error::NotSupported`](crate::Error::NotSupported) with `"retrieve_peripherals"`.
+    async fn retrieve_peripherals(
+        &self,
+        _options: RetrievePeripheralsOptions,
+    ) -> Result<Vec<Self::Peripheral>> {
+        Err(crate::Error::NotSupported(
+            "retrieve_peripherals".to_string(),
+        ))
+    }
+
     /// Returns a particular [`Peripheral`] by its address if it has been discovered.
     async fn peripheral(&self, id: &PeripheralId) -> Result<Self::Peripheral>;
 
@@ -640,6 +741,9 @@ pub trait Central: Send + Sync + Clone {
     /// Clears the list of [`Peripheral`]s that have been discovered so far. Connected peripherals
     /// should be disconnected before calling this method. On platforms that do not cache peripherals
     /// locally (e.g. BlueZ on Linux), this is a no-op.
+    ///
+    /// On CoreBluetooth (macOS/iOS), any still-connected peripheral is disconnected as part of
+    /// clearing it, without emitting a [`CentralEvent::DeviceDisconnected`] event.
     async fn clear_peripherals(&self) -> Result<()>;
 
     /// Get information about the Bluetooth adapter being used, such as the model or type.
@@ -648,11 +752,82 @@ pub trait Central: Send + Sync + Clone {
     /// be useful for debug logs.
     async fn adapter_info(&self) -> Result<String>;
 
+    /// Retrieve the Bluetooth address exposed by the local adapter, when available.
+    ///
+    /// `Ok(Some(address))` means the platform exposed a usable adapter Bluetooth address.
+    /// `Ok(None)` means the platform or its public API does not expose one. `Err` means
+    /// retrieving the adapter metadata failed operationally. This value is optional and is
+    /// not the portable adapter identity: callers should continue using the platform adapter
+    /// handle and [`PeripheralId`] for identity and lookup.
+    ///
+    /// ```no_run
+    /// # use btleplug::api::Central as _;
+    /// # async fn example(adapter: impl btleplug::api::Central) {
+    /// match adapter.adapter_address().await {
+    ///     Ok(Some(address)) => println!("adapter address: {address}"),
+    ///     Ok(None) => println!("adapter address is unavailable on this platform"),
+    ///     Err(error) => eprintln!("could not query adapter address: {error}"),
+    /// }
+    /// # }
+    /// ```
+    async fn adapter_address(&self) -> Result<Option<BDAddr>> {
+        Ok(None)
+    }
+
     /// Get information about the Bluetooth adapter state.
     async fn adapter_state(&self) -> Result<CentralState>;
 }
 
-/// The Manager is the entry point to the library, providing access to all the Bluetooth adapters on
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retrieve_options_default_is_explicit() {
+        assert_eq!(RetrievePeripheralsOptions::default().identifiers, None);
+        assert_eq!(RetrievePeripheralsOptions::default().services, None);
+    }
+
+    #[test]
+    fn retrieve_empty_identifier_selector_matches_nothing() {
+        assert!(!matches_identifier(&1_u8, &[]));
+    }
+
+    #[test]
+    fn retrieve_empty_service_selector_matches_nothing() {
+        assert!(!matches_service(&[Uuid::nil()], &[]));
+        assert!(!matches_service(&[], &[Uuid::nil()]));
+    }
+
+    #[test]
+    fn retrieve_selector_matching_uses_any_value() {
+        assert!(matches_identifier(&2_u8, &[1, 2, 3]));
+        assert!(matches_service(
+            &[Uuid::nil()],
+            &[Uuid::from_u128(1), Uuid::nil()],
+        ));
+    }
+
+    #[test]
+    fn retrieve_unknown_identifiers_are_omitted() {
+        let requested = [1_u8, 2_u8];
+        assert!(!matches_identifier(&3, &requested));
+    }
+
+    #[test]
+    fn retrieve_order_is_preserved() {
+        let merged = merge_retrieved_peripherals([3_u8, 1, 2], |value| *value);
+        assert_eq!(merged, vec![3, 1, 2]);
+    }
+
+    #[test]
+    fn retrieve_results_are_deduplicated() {
+        let merged = merge_retrieved_peripherals([1_u8, 2, 1, 3, 2], |value| *value);
+        assert_eq!(merged, vec![1, 2, 3]);
+    }
+}
+
+/// The Manager is the entry point for the library, providing access to all Bluetooth adapters on
 /// the system. You can obtain an instance from [`platform::Manager::new()`](crate::platform::Manager::new).
 ///
 /// ## Usage
@@ -677,4 +852,32 @@ pub trait Manager {
 
     /// Get a list of all Bluetooth adapters on the system. Each adapter implements [`Central`].
     async fn adapters(&self) -> Result<Vec<Self::Adapter>>;
+}
+
+#[cfg(all(test, feature = "serde"))]
+mod serde_tests {
+    use super::PeripheralProperties;
+
+    #[test]
+    fn peripheral_properties_round_trip_appearance() {
+        let properties = PeripheralProperties {
+            appearance: Some(0x0340),
+            ..PeripheralProperties::default()
+        };
+
+        let value = serde_json::to_value(&properties).unwrap();
+        assert_eq!(value["appearance"], 0x0340);
+
+        let decoded: PeripheralProperties = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.appearance, Some(0x0340));
+    }
+
+    #[test]
+    fn peripheral_properties_missing_appearance_defaults_to_none() {
+        let mut value = serde_json::to_value(PeripheralProperties::default()).unwrap();
+        value.as_object_mut().unwrap().remove("appearance").unwrap();
+
+        let properties: PeripheralProperties = serde_json::from_value(value).unwrap();
+        assert_eq!(properties.appearance, None);
+    }
 }

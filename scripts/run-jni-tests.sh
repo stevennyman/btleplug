@@ -13,7 +13,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 JAVA_SRC_DIR="$PROJECT_ROOT/src/droidplug/java/src/main/java"
-BUILD_DIR="$PROJECT_ROOT/target/debug/java"
+CARGO_TARGET_ROOT="${CARGO_TARGET_DIR:-$PROJECT_ROOT/target}"
+HOST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+BUILD_DIR="$CARGO_TARGET_ROOT/$HOST_TARGET/debug/java"
 JAR_DIR="$BUILD_DIR/libs"
 JAR_PATH="$JAR_DIR/btleplug-jni.jar"
 
@@ -97,16 +99,16 @@ compile_java() {
     rm -rf "$classes_dir"
     mkdir -p "$classes_dir"
 
-    # Only compile the gedgygedgy sources — the nonpolynomial sources
-    # depend on Android APIs and cannot be compiled with plain javac.
-    local gedgy_dir="$JAVA_SRC_DIR/io/github/gedgygedgy"
+    # Only compile the plain-Java rust support classes — the nonpolynomial
+    # sources depend on Android APIs and cannot be compiled with plain javac.
+    local rust_dir="$JAVA_SRC_DIR/io/github/gedgygedgy/rust"
     local sources=()
     while IFS= read -r -d '' f; do
         sources+=("$f")
-    done < <(find "$gedgy_dir" -name '*.java' -print0)
+    done < <(find "$rust_dir" -name '*.java' -print0)
 
     if [ ${#sources[@]} -eq 0 ]; then
-        die "No .java files found under $gedgy_dir"
+        die "No .java files found under $rust_dir"
     fi
 
     info "Found ${#sources[@]} Java source files"
@@ -132,7 +134,7 @@ run_tests() {
     info "Running jni_utils tests..."
 
     cd "$PROJECT_ROOT"
-    cargo test --features jni-host-tests -- --test-threads=1
+    cargo test --target "$HOST_TARGET" --features jni-host-tests -- --test-threads=1
 
     info "All tests passed!"
 }

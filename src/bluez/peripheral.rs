@@ -1,19 +1,21 @@
+use super::session_state::{ReadKey, SessionState};
 use async_trait::async_trait;
 use bluez_async::{
-    BluetoothEvent, BluetoothSession, CharacteristicEvent, CharacteristicFlags, CharacteristicId,
-    CharacteristicInfo, DescriptorInfo, DeviceId, DeviceInfo, MacAddress, ServiceInfo,
-    WriteOptions,
+    BluetoothError, BluetoothEvent, BluetoothSession, CharacteristicEvent, CharacteristicFlags,
+    CharacteristicId, CharacteristicInfo, DescriptorInfo, DeviceId, DeviceInfo, MacAddress,
+    ServiceInfo, WriteOptions,
 };
-use futures::future::{join_all, ready};
-use futures::stream::{Stream, StreamExt};
+use futures::future::ready;
+use futures::stream::{self, Stream, StreamExt, TryStreamExt};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "serde")]
 use serde_cr as serde;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::{self, Display, Formatter};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use uuid::Uuid;
 
 use crate::api::{
@@ -21,6 +23,9 @@ use crate::api::{
     Service, ValueNotification, WriteType,
 };
 use crate::{Error, Result};
+
+/// Maximum number of concurrent `get_descriptors()` D-Bus calls per `discover_services()` call.
+const MAX_CONCURRENT_DESCRIPTOR_LOOKUPS: usize = 8;
 
 #[derive(Clone, Debug)]
 struct CharacteristicInternal {
@@ -38,6 +43,37 @@ impl CharacteristicInternal {
 struct ServiceInternal {
     info: ServiceInfo,
     characteristics: HashMap<Uuid, CharacteristicInternal>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct DiscoveredServices {
+    services: HashMap<Uuid, ServiceInternal>,
+    /// Maps each discovered BlueZ `CharacteristicId` to `(characteristic_uuid, service_uuid)` for
+    /// O(1) notification labelling.
+    characteristic_uuids: HashMap<CharacteristicId, (Uuid, Uuid)>,
+}
+
+impl DiscoveredServices {
+    fn from_services(services: HashMap<Uuid, ServiceInternal>) -> Self {
+        let mut characteristic_uuids = HashMap::new();
+        for service in services.values() {
+            for characteristic in service.characteristics.values() {
+                characteristic_uuids.insert(
+                    characteristic.info.id.clone(),
+                    (characteristic.info.uuid, service.info.uuid),
+                );
+            }
+        }
+        Self {
+            services,
+            characteristic_uuids,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.services.clear();
+        self.characteristic_uuids.clear();
+    }
 }
 
 #[cfg_attr(
@@ -58,9 +94,10 @@ impl Display for PeripheralId {
 #[derive(Clone, Debug)]
 pub struct Peripheral {
     session: BluetoothSession,
+    state: SessionState,
     device: DeviceId,
     mac_address: BDAddr,
-    services: Arc<Mutex<HashMap<Uuid, ServiceInternal>>>,
+    services: Arc<RwLock<DiscoveredServices>>,
 }
 
 fn get_characteristic<'a>(
@@ -87,19 +124,20 @@ fn get_characteristic<'a>(
 }
 
 impl Peripheral {
-    pub(crate) fn new(session: BluetoothSession, device: DeviceInfo) -> Self {
+    pub(crate) fn new(session: BluetoothSession, state: SessionState, device: DeviceInfo) -> Self {
         Peripheral {
             session,
+            state,
             device: device.id,
             mac_address: device.mac_address.into(),
-            services: Arc::new(Mutex::new(HashMap::new())),
+            services: Arc::new(RwLock::new(DiscoveredServices::default())),
         }
     }
 
     fn characteristic_info(&self, characteristic: &Characteristic) -> Result<CharacteristicInfo> {
-        let services = self.services.lock().map_err(Into::<Error>::into)?;
+        let discovered = self.services.read().map_err(Into::<Error>::into)?;
         get_characteristic(
-            &services,
+            &discovered.services,
             &characteristic.service_uuid,
             &characteristic.uuid,
         )
@@ -108,9 +146,9 @@ impl Peripheral {
     }
 
     fn descriptor_info(&self, descriptor: &Descriptor) -> Result<DescriptorInfo> {
-        let services = self.services.lock().map_err(Into::<Error>::into)?;
+        let discovered = self.services.read().map_err(Into::<Error>::into)?;
         let characteristic = get_characteristic(
-            &services,
+            &discovered.services,
             &descriptor.service_uuid,
             &descriptor.characteristic_uuid,
         )?;
@@ -126,6 +164,11 @@ impl Peripheral {
     async fn device_info(&self) -> Result<DeviceInfo> {
         Ok(self.session.get_device_info(&self.device).await?)
     }
+
+    fn clear_discovered_services(&self) -> Result<()> {
+        self.services.write().map_err(Into::<Error>::into)?.clear();
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -139,14 +182,13 @@ impl api::Peripheral for Peripheral {
     }
 
     fn mtu(&self) -> u16 {
-        let services = self.services.lock().unwrap();
-        for (_, service) in services.iter() {
-            for (_, characteristic) in service.characteristics.iter() {
-                return characteristic.info.mtu.unwrap();
-            }
-        }
-
-        api::DEFAULT_MTU_SIZE
+        let discovered = self.services.read().unwrap();
+        discovered
+            .services
+            .values()
+            .flat_map(|s| s.characteristics.values())
+            .find_map(|c| c.info.mtu)
+            .unwrap_or(api::DEFAULT_MTU_SIZE)
     }
 
     async fn properties(&self) -> Result<Option<PeripheralProperties>> {
@@ -156,6 +198,7 @@ impl api::Peripheral for Peripheral {
             address_type: Some(device_info.address_type.into()),
             local_name: device_info.alias.or(device_info.name.clone()),
             advertisement_name: device_info.name,
+            appearance: device_info.appearance,
             tx_power_level: device_info.tx_power,
             rssi: device_info.rssi,
             manufacturer_data: device_info.manufacturer_data,
@@ -168,8 +211,9 @@ impl api::Peripheral for Peripheral {
 
     fn services(&self) -> BTreeSet<Service> {
         self.services
-            .lock()
+            .read()
             .unwrap()
+            .services
             .values()
             .map(|service| service.into())
             .collect()
@@ -181,11 +225,32 @@ impl api::Peripheral for Peripheral {
     }
 
     async fn connect(&self) -> Result<()> {
-        self.session.connect(&self.device).await?;
-        Ok(())
+        let disconnect_session = self.session.clone();
+        let disconnect_device = self.device.clone();
+        self.state
+            .connect_coordinated(
+                &self.device,
+                || self.is_connected(),
+                || self.clear_discovered_services(),
+                || async {
+                    self.session.connect(&self.device).await?;
+                    Ok(())
+                },
+                move || async move {
+                    if let Err(err) = disconnect_session.disconnect(&disconnect_device).await {
+                        log::debug!(
+                            "Failed to withdraw abandoned connect for {:?}: {}",
+                            disconnect_device,
+                            err
+                        );
+                    }
+                },
+            )
+            .await
     }
 
     async fn disconnect(&self) -> Result<()> {
+        self.clear_discovered_services()?;
         self.session.disconnect(&self.device).await?;
         Ok(())
     }
@@ -195,7 +260,7 @@ impl api::Peripheral for Peripheral {
         let services = self.session.get_services(&self.device).await?;
         for service in services {
             let characteristics = self.session.get_characteristics(&service.id).await?;
-            let characteristics = join_all(
+            let characteristics: Vec<_> = stream::iter(
                 characteristics
                     .into_iter()
                     .fold(
@@ -203,39 +268,51 @@ impl api::Peripheral for Peripheral {
                         // This "should" be unique, but of course it's not enforced
                         HashMap::<Uuid, CharacteristicInfo>::new(),
                         |mut map, characteristic| {
-                            if !map.contains_key(&characteristic.uuid) {
-                                map.insert(characteristic.uuid, characteristic);
-                            }
+                            map.entry(characteristic.uuid).or_insert(characteristic);
                             map
                         },
                     )
-                    .into_iter()
-                    .map(|mapped_characteristic| async {
-                        let characteristic = mapped_characteristic.1;
+                    .into_values()
+                    .map(|characteristic| async move {
+                        let _permit = self.state.acquire_descriptor_lookup_permit().await;
                         let descriptors = self
                             .session
                             .get_descriptors(&characteristic.id)
-                            .await
-                            .unwrap_or(Vec::new())
+                            .await?
                             .into_iter()
                             .map(|descriptor| (descriptor.uuid, descriptor))
                             .collect();
-                        CharacteristicInternal::new(characteristic, descriptors)
+                        Ok::<_, Error>(CharacteristicInternal::new(characteristic, descriptors))
                     }),
             )
-            .await;
-            services_internal.insert(
-                service.uuid,
-                ServiceInternal {
-                    info: service,
-                    characteristics: characteristics
-                        .into_iter()
-                        .map(|characteristic| (characteristic.info.uuid, characteristic))
-                        .collect(),
-                },
-            );
+            .buffer_unordered(MAX_CONCURRENT_DESCRIPTOR_LOOKUPS)
+            .try_collect()
+            .await?;
+            // A device may expose several services with the same UUID.
+            // Inserting by UUID would keep only the one BlueZ listed last and
+            // lose the characteristics of the others, so merge them under the
+            // one UUID instead. The first characteristic of each UUID wins, as
+            // it does within a single service.
+            let characteristics = characteristics
+                .into_iter()
+                .map(|characteristic| (characteristic.info.uuid, characteristic));
+            match services_internal.entry(service.uuid) {
+                Entry::Occupied(mut same_uuid) => {
+                    let merged: &mut ServiceInternal = same_uuid.get_mut();
+                    for (uuid, characteristic) in characteristics {
+                        merged.characteristics.entry(uuid).or_insert(characteristic);
+                    }
+                }
+                Entry::Vacant(first) => {
+                    first.insert(ServiceInternal {
+                        info: service,
+                        characteristics: characteristics.collect(),
+                    });
+                }
+            }
         }
-        *(self.services.lock().map_err(Into::<Error>::into)?) = services_internal;
+        *(self.services.write().map_err(Into::<Error>::into)?) =
+            DiscoveredServices::from_services(services_internal);
         Ok(())
     }
 
@@ -258,10 +335,15 @@ impl api::Peripheral for Peripheral {
 
     async fn read(&self, characteristic: &Characteristic) -> Result<Vec<u8>> {
         let characteristic_info = self.characteristic_info(characteristic)?;
-        Ok(self
-            .session
-            .read_characteristic_value(&characteristic_info.id)
-            .await?)
+        let session = self.session.clone();
+        let id = characteristic_info.id;
+        self.state
+            .read_serialized(
+                &self.device,
+                ReadKey::Characteristic(id.clone()),
+                || async move { Ok(session.read_characteristic_value(&id).await?) },
+            )
+            .await
     }
 
     async fn subscribe(&self, characteristic: &Characteristic) -> Result<()> {
@@ -271,7 +353,10 @@ impl api::Peripheral for Peripheral {
 
     async fn unsubscribe(&self, characteristic: &Characteristic) -> Result<()> {
         let characteristic_info = self.characteristic_info(characteristic)?;
-        Ok(self.session.stop_notify(&characteristic_info.id).await?)
+        match self.session.stop_notify(&characteristic_info.id).await {
+            Err(BluetoothError::DbusError(e)) if is_no_notify_session(&e) => Ok(()),
+            result => Ok(result?),
+        }
     }
 
     async fn notifications(&self) -> Result<Pin<Box<dyn Stream<Item = ValueNotification> + Send>>> {
@@ -279,7 +364,7 @@ impl api::Peripheral for Peripheral {
         let events = self.session.device_event_stream(&device_id).await?;
         let services = self.services.clone();
         Ok(Box::pin(events.filter_map(move |event| {
-            ready(value_notification(event, &device_id, services.clone()))
+            ready(value_notification(event, &device_id, &services))
         })))
     }
 
@@ -298,47 +383,37 @@ impl api::Peripheral for Peripheral {
 
     async fn read_descriptor(&self, descriptor: &Descriptor) -> Result<Vec<u8>> {
         let descriptor_info = self.descriptor_info(descriptor)?;
-        Ok(self
-            .session
-            .read_descriptor_value(&descriptor_info.id)
-            .await?)
+        let session = self.session.clone();
+        let id = descriptor_info.id;
+        self.state
+            .read_serialized(
+                &self.device,
+                ReadKey::Descriptor(id.clone()),
+                || async move { Ok(session.read_descriptor_value(&id).await?) },
+            )
+            .await
     }
 }
 
 fn value_notification(
     event: BluetoothEvent,
     device_id: &DeviceId,
-    services: Arc<Mutex<HashMap<Uuid, ServiceInternal>>>,
+    services: &RwLock<DiscoveredServices>,
 ) -> Option<ValueNotification> {
     match event {
         BluetoothEvent::Characteristic {
             id,
             event: CharacteristicEvent::Value { value },
         } if id.service().device() == *device_id => {
-            let services = services.lock().unwrap();
-            let (charac, service) = find_characteristic_by_id(&services, id.clone())?;
+            let (uuid, service_uuid) = *services.read().unwrap().characteristic_uuids.get(&id)?;
             Some(ValueNotification {
-                uuid: charac.uuid,
-                service_uuid: service.uuid,
+                uuid,
+                service_uuid,
                 value,
             })
         }
         _ => None,
     }
-}
-
-fn find_characteristic_by_id(
-    services: &HashMap<Uuid, ServiceInternal>,
-    characteristic_id: CharacteristicId,
-) -> Option<(&CharacteristicInfo, &ServiceInfo)> {
-    for service in services.values() {
-        for characteristic in service.characteristics.values() {
-            if characteristic.info.id == characteristic_id {
-                return Some((&characteristic.info, &service.info));
-            }
-        }
-    }
-    None
 }
 
 impl From<WriteType> for bluez_async::WriteType {
@@ -392,8 +467,8 @@ fn make_characteristic(
         uuid: info.uuid,
         properties: info.flags.into(),
         descriptors: descriptors
-            .iter()
-            .map(|(_, descriptor)| make_descriptor(descriptor, info.uuid, service_uuid))
+            .values()
+            .map(|descriptor| make_descriptor(descriptor, info.uuid, service_uuid))
             .collect(),
         service_uuid,
     }
@@ -447,5 +522,104 @@ impl From<CharacteristicFlags> for CharPropFlags {
             result.insert(CharPropFlags::WRITABLE_AUXILIARIES);
         }
         result
+    }
+}
+
+/// BlueZ tracks notify sessions per D-Bus client and rejects `StopNotify` when this client has none
+/// (e.g. a repeated unsubscribe). There is nothing for this client to stop, so treat it as success.
+fn is_no_notify_session(error: &dbus::Error) -> bool {
+    error.name() == Some("org.bluez.Error.Failed")
+        && error.message() == Some("No notify session started")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DiscoveredServices, is_no_notify_session, value_notification};
+    use crate::api::ValueNotification;
+    use bluez_async::{BluetoothEvent, CharacteristicEvent, CharacteristicId};
+    use std::collections::HashMap;
+    use std::sync::RwLock;
+    use uuid::Uuid;
+
+    #[test]
+    fn no_notify_session_error_is_recognised() {
+        let error = dbus::Error::new_custom("org.bluez.Error.Failed", "No notify session started");
+        assert!(is_no_notify_session(&error));
+    }
+
+    #[test]
+    fn other_bluez_failures_are_not_recognised() {
+        let error = dbus::Error::new_custom("org.bluez.Error.Failed", "Not connected");
+        assert!(!is_no_notify_session(&error));
+        let error =
+            dbus::Error::new_custom("org.bluez.Error.NotPermitted", "No notify session started");
+        assert!(!is_no_notify_session(&error));
+    }
+
+    fn characteristic_id(device: &str, characteristic: &str) -> CharacteristicId {
+        let path = format!("/org/bluez/hci0/{}/service0022/{}", device, characteristic);
+        serde_json::from_value(serde_json::json!({ "object_path": path })).unwrap()
+    }
+
+    fn value_event(id: &CharacteristicId) -> BluetoothEvent {
+        BluetoothEvent::Characteristic {
+            id: id.clone(),
+            event: CharacteristicEvent::Value { value: vec![1, 2] },
+        }
+    }
+
+    #[test]
+    fn value_notification_is_labelled_by_characteristic_id() {
+        let known = characteristic_id("dev_11_22_33_44_55_66", "char0033");
+        let unknown = characteristic_id("dev_11_22_33_44_55_66", "char0044");
+        let foreign = characteristic_id("dev_AA_BB_CC_DD_EE_FF", "char0033");
+        let device_id = known.service().device();
+        let uuid = Uuid::from_u128(0x2a37);
+        let service_uuid = Uuid::from_u128(0x180d);
+        let services = RwLock::new(DiscoveredServices {
+            services: HashMap::new(),
+            characteristic_uuids: HashMap::from([
+                (known.clone(), (uuid, service_uuid)),
+                (foreign.clone(), (uuid, service_uuid)),
+            ]),
+        });
+
+        assert_eq!(
+            value_notification(value_event(&known), &device_id, &services),
+            Some(ValueNotification {
+                uuid,
+                service_uuid,
+                value: vec![1, 2],
+            })
+        );
+        assert_eq!(
+            value_notification(value_event(&unknown), &device_id, &services),
+            None
+        );
+        assert_eq!(
+            value_notification(value_event(&foreign), &device_id, &services),
+            None
+        );
+    }
+
+    #[test]
+    fn clearing_discovered_services_drops_notification_index() {
+        let known = characteristic_id("dev_11_22_33_44_55_66", "char0033");
+        let device_id = known.service().device();
+        let uuid = Uuid::from_u128(0x2a37);
+        let service_uuid = Uuid::from_u128(0x180d);
+        let services = RwLock::new(DiscoveredServices {
+            services: HashMap::new(),
+            characteristic_uuids: HashMap::from([(known.clone(), (uuid, service_uuid))]),
+        });
+
+        assert!(value_notification(value_event(&known), &device_id, &services).is_some());
+        services.write().unwrap().clear();
+        assert!(services.read().unwrap().services.is_empty());
+        assert!(services.read().unwrap().characteristic_uuids.is_empty());
+        assert_eq!(
+            value_notification(value_event(&known), &device_id, &services),
+            None
+        );
     }
 }

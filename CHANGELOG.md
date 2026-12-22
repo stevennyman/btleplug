@@ -1,3 +1,357 @@
+# 0.13.7 (2026-12-20)
+
+## Bugfixes
+
+### Cross-Platform / API
+- Increase CoreBluetooth and WinRT broadcast channel capacities (`events_channel`
+  from 16 to 1024 and `notifications_channel` from 16 to 256) and log a warning
+  with the skipped count when a stream lags instead of silently dropping events
+  or notifications. (#519)
+- Fix `BDAddr::from_str_no_delim` panicking on 12-byte non-ASCII UTF-8 strings
+  that straddle 2-byte boundaries; it now returns
+  `ParseBDAddrError::IncorrectByteCount`. (#565, fixes #564)
+- Escape untrusted device names in CoreBluetooth trace logs (`peripheral_debug`)
+  and Windows `Peripheral` `Display` formatting so device names cannot inject
+  newlines or terminal escape sequences. (#565, fixes #540)
+
+### Linux (`bluez`)
+- Request `Transport::Le` unconditionally in `start_scan()` instead of
+  `Transport::Auto`, preventing interleaved classic BR/EDR inquiries that caused
+  missed LE advertisements and blocked classic Bluetooth operations on dual-mode
+  adapters. (#509)
+- Avoid unnecessary `get_device_info()` D-Bus round-trips in `central_events()`
+  by deriving `PeripheralId` directly from signal `DeviceId`s and emitting
+  `DeviceDiscovered` unconditionally. (#565, fixes #558)
+- Index discovered characteristics by `CharacteristicId` under a single `RwLock`
+  for O(1) notification lookup without mutex contention across streams. (#565,
+  fixes #559)
+- Serialize concurrent reads per attribute, cap in-flight reads per device (8) and
+  per session (64), and bound concurrent descriptor lookups in
+  `discover_services()` (8 per peripheral, 32 per session) while propagating
+  descriptor lookup errors so slow peripherals cannot exhaust `dbus-daemon`'s
+  pending-reply limit. (#565, fixes #560, #561)
+- Clear cached GATT services on `disconnect()` and at the start of `connect()`
+  so reconnects cannot route operations to stale D-Bus object paths. (#565,
+  fixes #562)
+- Cancel in-progress `connect()` attempts when the last caller's future is
+  dropped or service discovery times out, preserving already-connected links and
+  gating immediate retries until withdrawal completes. (#565, fixes #563)
+
+### macOS / iOS (`corebluetooth`)
+- Preserve FIFO ordering for `WriteType::WithoutResponse` and sweep/skip
+  abandoned queued writes whose caller dropped their future. (#565, fixes #541,
+  #542)
+- Emit `CentralEvent::DeviceConnected` from the adapter event loop before waking
+  `connect()` waiters, remove duplicate caller-side connect/disconnect event
+  emissions, reply immediately on `disconnect()` when already disconnected,
+  return `Error::NotConnected` on `read_rssi()` and `discover_services()` when
+  disconnected, and drain queued disconnect waiters on connection failure.
+  (#565, fixes #536, #544, #546)
+- Cancel in-progress `connect()` when the last caller's future is dropped and
+  defer immediate connection retries until cancellation completes. (#565, fixes
+  #563)
+- Reattach still-held `Peripheral` handles and their notification streams across
+  disconnects and `clear_peripherals()` upon rediscovery or
+  `retrieve_peripherals()`. (#565, fixes #545)
+- Stop scanning immediately when the last `Adapter` and `events()` stream drop,
+  even while a `Peripheral` handle is still held. (#565, fixes #543)
+- Guard nullable `CBCharacteristic.service` and `CBDescriptor.characteristic`
+  back-pointers in write and descriptor callbacks instead of panicking on nil.
+  (#565, fixes #535)
+- Bound per-peripheral `manufacturer_data` and `service_data` maps at 64
+  entries, remove redundant included-service discovery, and track undiscovered
+  characteristics in O(1) to avoid O(m²) rescans during descriptor discovery.
+  (#565, fixes #537, #538, #539)
+
+### Windows (`winrtble`)
+- Apply the 5-second timeout to cached GATT characteristic and descriptor
+  fallback queries (returning `Error::TimedOut`) and call
+  `IAsyncOperation::Cancel()` on timeout or caller drop. (#521)
+- Unify generation-tagged connection and discovery cancellation lifecycle: gate
+  `ConnectionStatusChanged` and `MaxPduSizeChanged` callbacks by active attempt
+  generation (with fallible `MaxPduSize()` handling), track pre-install link
+  loss, drop stale disconnected `BLEDevice` handles on reconnect, and race
+  `connect()` and `discover_services()` against disconnect and link-loss
+  signals. (#565, fixes #548, #550, #551, #553, #554, #555)
+- Map `GattCommunicationStatus::Unreachable` to `Error::NotConnected` during
+  characteristic and descriptor discovery without caching incomplete services,
+  and retain and close replaced `GattDeviceService` handles on rediscovery so
+  Windows tears down the BLE link cleanly. (#565, fixes #552, #557)
+- Lazily allocate `ble_services` and the notification broadcast channel on first
+  use, bound per-peripheral advertised service UUIDs at 1024 entries, and evict
+  least-recently-matched entries in the scan-response `MatchCache` instead of
+  rejecting all new addresses once full. (#565, fixes #547, #549, #556)
+
+### Android (`droidplug`)
+- Lazily create the Java `Peripheral` object and JNI global reference on first
+  GATT use so scanning rotating addresses cannot exhaust ART's JNI global
+  reference table, and bound JNI local references per service, characteristic,
+  and descriptor in `discover_services()`. (#565, fixes #524, #527)
+- Replace unchecked `JByteArray::from_raw` casts in scan result parsing with
+  checked `cast_local`, and gate `ScanResult.getTxPower()` on Android API 26+
+  (falling back to `ScanRecord.getTxPowerLevel()`) so scanning works on API
+  24/25. (#565, fixes #531, #534)
+- Close `BluetoothGatt` before dispatching `STATE_DISCONNECTED`, ignore
+  callbacks from superseded `BluetoothGatt` clients, unblock `disconnect()`
+  during in-flight GATT operations, and cancel timed-out or dropped `connect()`
+  attempts without leaking links. (#565, fixes #523, #530, #563)
+- Drain the Java command queue iteratively to prevent `StackOverflowError`,
+  cancel dropped JNI futures and streams, and deterministically close Java
+  wakers without relying on `finalize()`. (#565, fixes #526, #528, #529)
+- Bound `QueueStream` notifications (default 1024, drop-oldest), prune dead
+  `WeakReference` notification streams, use Android API 33+ 3-arg
+  `writeCharacteristic`/`onCharacteristicChanged` to avoid the
+  shared-characteristic value race, and carry `service_uuid` across JNI in both
+  directions. (#565, fixes #522, #525, #532, #533)
+
+# 0.13.6 (2026-12-13)
+
+## Bugfixes
+
+- Fix Android (`droidplug`) leaking `BluetoothGatt` client registrations when a
+  peripheral disconnects unexpectedly with no command in flight. Repeated drops
+  and reconnects could exhaust Android's ~30-slot GATT client table, causing
+  status 133 errors and broken scans until app restart. (#502)
+- Fix CoreBluetooth (macOS/iOS) leaking a background thread and
+  `CBCentralManager` for every `Manager::adapters()` call. The CoreBluetooth
+  thread now exits once the `Adapter`, any handed-out `Peripheral`s, and their
+  event/notification streams have been dropped. (#508, fixes #500)
+- Fix CoreBluetooth leaking its `CBqueue` libdispatch queue for the life of the
+  process by releasing our reference after `CBCentralManager` retains it. (#513)
+- Fix CoreBluetooth `retrieve_peripherals()` and `clear_peripherals()` hanging
+  indefinitely if the adapter event-loop task has exited; reply futures now
+  complete with an error. (#514)
+- Demote CoreBluetooth's normal peripheral event-loop teardown log message from
+  `info` to `trace`. (#516)
+- Fix BlueZ `discover_services()` dropping earlier services when a peripheral
+  exposes multiple GATT services sharing the same UUID by merging their
+  characteristics instead of overwriting the map entry. (#511)
+- Fix Windows (`winrtble`) `request_connection_parameters()` having no lasting
+  effect by retaining the `BluetoothLEPreferredConnectionParametersRequest` for
+  the lifetime of the connection (and closing replaced requests and on drop).
+  (#505)
+- Fix Windows (`winrtble`) `discover_services()` silently returning an empty or
+  stale service list on non-`Success` `GattCommunicationStatus` instead of
+  propagating the error. (#505)
+- Fix Windows (`winrtble`) characteristic subscriptions preferring `Indicate`
+  over `Notify` when a characteristic advertises both; `Notify` is now
+  preferred, matching CoreBluetooth and BlueZ. (#505)
+- Fix Windows (`winrtble`) characteristic discovery failing with `AccessDenied`
+  on services that require being opened first by calling
+  `OpenAsync(SharedReadAndWrite)` (with a timeout) before discovering
+  characteristics. (#507)
+- Fix `droidplug` host JNI tests failing to locate `btleplug-jni.jar` under
+  Cargo 1.100+'s test binary directory layout. (#512)
+
+# 0.13.5 (2026-10-10)
+
+## Bugfixes
+
+- Fix Android (`droidplug`) notification streams losing notifications, or
+  stopping entirely while the polling thread spun at full CPU. The Java
+  notification queue removed items outside its lock while the Bluetooth
+  callback thread added to it, which could corrupt the queue so that every
+  later poll failed and the error was silently retried. (#497)
+- Fix Android `init` failing with `failed to resolve Java class
+  'com/nonpolynomial/btleplug/android/impl/Adapter'` when called from a thread
+  attached from native code, such as Dioxus's `manganis`. The `Adapter` class is
+  now resolved through the thread's context class loader, like every other
+  btleplug class. The calling thread's context class loader must be the
+  application's. (#495)
+- Fix CoreBluetooth memory growing without bound while scanning. The
+  CoreBluetooth thread never drained an autorelease pool, so Objective-C objects
+  autoreleased for every advertisement report, such as peripheral name
+  conversions, were held for the life of the process. (#494)
+- Fix BlueZ `connect()` failing with `Service discovery timed out` for
+  peripherals that take longer than 5 seconds to resolve services, which is
+  common for unpaired devices that BlueZ has no service cache for. The timeout
+  is now 30 seconds. (#496)
+- Fix BlueZ adapters that report a `bluetooth` modalias being missing from
+  `Manager::adapters()`.
+
+## Dependencies
+
+- Update `bluez-async` from 0.8.2 to 0.9.0.
+
+# 0.13.4 (2026-10-03)
+
+## Behavior Changes
+
+- **Windows Coded PHY scanning is now opt-in**: Scans no longer request the
+  Coded (long-range) PHY by default, restoring the scanning behavior from
+  before 0.13.0. Since 0.13.0, scans requested it on every adapter that reported
+  Coded PHY support, but some of those adapters then stopped delivering most 1M
+  PHY advertisements, so ordinary nearby devices were never discovered.
+  Applications that need devices advertising on the Coded PHY should call
+  `Adapter::set_use_coded_phy(true)` before `start_scan()`. (#493)
+
+## Features
+
+- Add `Adapter::set_use_coded_phy()` on Windows to opt in to receiving
+  advertisements on the Coded PHY. It has no effect on adapters that do not
+  report Coded PHY support, where requesting it would stop scans from reporting
+  any advertisements. (#493)
+
+# 0.13.3 (2026-09-27)
+
+## Bugfixes
+
+- Fix a race between waking and closing Android (`droidplug`) JNI adapter
+  closures that could free a closure while another thread was still calling
+  it. Concurrent wake and close were enough to trigger SIGSEGV/SIGBUS crashes
+  through `fn_adapter_call_internal`, which dominated the native crash rate of
+  Android apps using btleplug. Closures are now reference counted in the
+  adapter object's handle field, and wake/close access to that field is
+  serialized on the object monitor, so an in-flight call always holds its own
+  reference.
+- Fix CoreBluetooth `discover_services()` never resolving when service or
+  characteristic discovery reported an error, when the peripheral had no
+  services, or when the peripheral was no longer known to the adapter. Service
+  discovery errors are now returned, and a characteristic discovery error
+  completes that service without characteristics. (#486)
+- Fix CoreBluetooth panics on late or unexpected discovery callbacks, such as
+  characteristics for included services or descriptors arriving after discovery
+  finished. The panic killed the CoreBluetooth event thread, so every later
+  operation on the adapter hung. (#487)
+- Fix concurrent CoreBluetooth `connect()`, `disconnect()`, or
+  `discover_services()` calls on one peripheral leaving all but the last caller
+  waiting forever. Every concurrent caller now receives the result. (#488)
+- Fix CoreBluetooth reads, writes, subscriptions, and descriptor operations
+  never resolving when services were rediscovered, invalidated by the device, or
+  when peripherals were cleared. Rediscovery keeps in-flight operations on
+  attributes that still exist, operations on attributes that disappear fail with
+  an error, and a services-modified event only drops the invalidated services.
+  On CoreBluetooth, `Central::clear_peripherals()` now disconnects any
+  peripheral that is still connected. (#489)
+- Fix a Windows deadlock when GATT operations ran concurrently on
+  characteristics of the same service, for example two `subscribe()` calls
+  joined on one task. (#481)
+- Fix a Windows scanner crash when a nearby device advertised a truncated
+  service data section. (#482)
+- Fix 128-bit service data UUIDs being reported byte-reversed on Windows. (#483)
+- Fix every GATT operation failing on Windows after reconnecting a device whose
+  connection dropped, until `disconnect()` was called explicitly. `connect()` on
+  an already connected peripheral now returns immediately. (#484)
+- Fix BlueZ `mtu()` panicking on BlueZ versions that do not report the MTU
+  (older than 5.62). The panic also poisoned the peripheral's service cache,
+  breaking every later operation on it. (#485)
+- Fix a failed Android service discovery never resolving `discover_services()`
+  and permanently blocking the peripheral's command queue. (#491)
+- Fix an Android disconnect during a descriptor read or write, MTU request, or
+  RSSI read permanently blocking the peripheral's command queue and suppressing
+  `DeviceDisconnected`. Any operation interrupted by a disconnect now fails with
+  `Error::NotConnected`; previously writes could report success and reads or
+  discovery failed with an unrelated JNI error. (#490)
+- Fix failed Android GATT reads and writes being reported as success. Failures,
+  such as insufficient authentication, are now returned as errors that include
+  the GATT status code. (#492)
+- Fix CoreBluetooth discovery callbacks queued before `stop_scan()` re-adding
+  peripherals after `clear_peripherals()`, so `Central::peripherals()` could
+  still return a device (and `DeviceDiscovered` could fire) immediately after
+  stopping the scan and clearing. Advertisement callbacks that arrive after
+  `stop_scan()` are now ignored.
+- Fix BlueZ `unsubscribe()` failing with "No notify session started" when the
+  characteristic was not subscribed, for example on a repeated unsubscribe.
+  Unsubscribing a characteristic that is not subscribed now succeeds on every
+  backend.
+- Fix Windows `retrieve_peripherals()` with a service filter taking a minute or
+  more when the system listed a stale "connected" device whose GATT services
+  could not be read. Connected devices are now queried concurrently, and a
+  device that does not answer within 5 seconds is treated as having no
+  services.
+- Fix Android `connect()` failing with `Error::NotConnected` when a connection
+  failed to be established (HCI 0x3E, which Android reports as GATT status
+  133). Such attempts are now retried up to twice. After a failed connect, the
+  failed `BluetoothGatt` is closed instead of being reused by the next
+  `connect()`.
+
+# 0.13.2 (2026-09-20)
+
+## Bugfixes
+
+- Fix callback memory leak on windows when adapters are constantly allocated and freed. (#476)
+
+# 0.13.1 (2026-09-17)
+
+## Bugfixes
+
+- Only request Coded PHY scanning on Windows when the adapter supports it.
+  Adapters without Coded PHY support (e.g. Bluetooth 4.x dongles) accepted the
+  request and started scans, but those scans never delivered a single
+  advertisement. (#473)
+- Fix CoreBluetooth `subscribe()` never resolving when the remote device refuses
+  the notification request. Refused requests are now resolved with an error, and
+  overlapping subscribe and unsubscribe requests on one characteristic can no
+  longer be misrouted to each other. (#471)
+- Make `AdapterManager::add_peripheral()` idempotent, fixing a process abort when
+  two scan results for the same device raced on insertion. This was most likely
+  on Android, where rescans re-report devices already held by the shared adapter
+  manager. Duplicate insertions now keep the existing peripheral.
+- `AdapterManager::add_peripheral()` now returns the canonical stored instance,
+  so a caller that loses a race against an existing peripheral receives the live
+  one instead of a fresh wrapper without its connection state.
+
+# 0.13.0 (2026-08-29)
+
+## Features
+
+- Add `Central::retrieve_peripherals()` and `RetrievePeripheralsOptions` for
+  retrieving peripherals by identifier or advertised service without scanning.
+  This is supported on Linux, macOS/iOS, and Windows; Android returns
+  `Error::NotSupported`.
+- Add `Central::adapter_address()` for retrieving the local adapter address on
+  Linux and Windows. Apple platforms and ordinary Android applications return
+  `Ok(None)` because their public APIs do not expose this address.
+- Implement `Central::add_peripheral()` on Windows, allowing bonded or already
+  connected devices to be reached by address without waiting for an
+  advertisement.
+- Add `appearance` to `PeripheralProperties`, populated from GAP Appearance
+  advertising data on Windows, Linux, and Android. CoreBluetooth does not expose
+  this advertising field, so it remains `None` on Apple platforms.
+- Add support for receiving advertisements on the Bluetooth LE Coded PHY on
+  Windows where supported.
+
+## Bugfixes
+
+- Fix CoreBluetooth service discovery hanging when descriptor discovery fails.
+- Fix CoreBluetooth `clear_peripherals()` so cleared devices can be rediscovered
+  and emit fresh discovery events.
+- Report the negotiated CoreBluetooth MTU after service discovery instead of
+  always returning the default MTU.
+- Preserve complete local names over shortened names across split or repeated
+  advertisements on Android, macOS/iOS, and Windows.
+- Fix filtered Windows scans dropping scan-response packets that omit service
+  UUIDs, and prevent stale scan-response matches from leaking between scans.
+- Propagate Android JNI callback and initialization failures consistently while
+  preserving Java exception details.
+- Harden Windows characteristic subscription state so repeated subscriptions do
+  not install duplicate handlers and failed CCCD operations remain retryable.
+  (#326)
+- Clarify that `Peripheral::properties()` is a backend-dependent snapshot and
+  may be unavailable, incomplete, or stale. (#339)
+- Prevent CoreBluetooth descriptor discovery and GATT operation failures from
+  hanging pending futures or panicking on missing relationships. (#397, #422)
+- Run compatible CoreBluetooth operations through FIFO queues, preserve
+  write-without-response ordering under backpressure, and complete pending
+  operations safely on disconnect or late callbacks. (#464)
+- Remove stale CoreBluetooth peripheral event senders after dispatch failures so
+  peripherals can be rediscovered cleanly. (#469)
+- Expand Android JNI host-test coverage for futures, streams, and environment
+  setup across worker threads. (#427)
+- Update the event-driven discovery example to describe its async-task usage.
+  (#460)
+
+## Breaking Changes
+
+- **Android minimum SDK**: Android API 24 (Android 7.0) or newer is now required.
+- **`PeripheralProperties` struct literals**: The new `appearance` field must be
+  initialized by callers that construct this public struct directly.
+
+## Dependencies
+
+- Update `jni` from 0.19 to 0.22 and migrate the Android backend to its current
+  API.
+
 # 0.12.0 (2026-03-08)
 
 ## Features

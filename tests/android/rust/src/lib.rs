@@ -40,8 +40,9 @@ pub fn find_descriptor(
     );
 }
 
-use jni::objects::JClass;
-use jni::JNIEnv;
+use jni::objects::{JClass, JObject, JThread};
+use jni::{Env, EnvUnowned, jni_str};
+use jni::errors::ThrowRuntimeExAndDefault;
 use std::sync::OnceLock;
 use tokio::runtime::Runtime;
 
@@ -58,7 +59,7 @@ fn runtime() -> &'static Runtime {
 const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(55);
 
 /// Run a test function on the global runtime, converting panics to JNI exceptions.
-fn run_test(env: &JNIEnv, test_name: &str, f: impl std::future::Future<Output = ()>) {
+fn run_test(env: &mut Env, test_name: &str, f: impl std::future::Future<Output = ()>) {
     log::info!("[START] {}", test_name);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         runtime().block_on(async {
@@ -78,38 +79,61 @@ fn run_test(env: &JNIEnv, test_name: &str, f: impl std::future::Future<Output = 
                 "test panicked".to_string()
             };
             log::error!("[FAIL] {}: {}", test_name, msg);
-            env.throw_new("java/lang/RuntimeException", &msg).ok();
+            let jni_msg = jni::strings::JNIString::from(msg.as_str());
+            env.throw_new(jni_str!("java/lang/RuntimeException"), &jni_msg).ok();
         }
     }
 }
 
-/// Initialize btleplug's Android/JNI layer. Must be called once before any tests.
+/// Runs `platform::init` on a natively attached thread with the app's context class loader.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nonpolynomial_btleplug_test_NativeTests_initBtleplug(
-    env: JNIEnv,
-    _class: JClass,
+    mut env: EnvUnowned,
+    this: JObject,
 ) {
     android_logger::init_once(
         android_logger::Config::default()
             .with_max_level(log::LevelFilter::Debug)
             .with_tag("btleplug-test"),
     );
-    btleplug::platform::init(&env).expect("failed to initialize btleplug");
+    env.with_env(|env| -> btleplug::Result<()> {
+        let loader = env.get_object_class(&this)?.get_class_loader(env)?;
+        let loader = env.new_global_ref(loader)?;
+        let vm = env.get_java_vm()?;
+        std::thread::spawn(move || {
+            vm.attach_current_thread(|env| -> btleplug::Result<()> {
+                JThread::current_thread(env)?.set_context_class_loader(env, &loader)?;
+                btleplug::platform::init(env)
+            })
+        })
+        .join()
+        .expect("btleplug init thread panicked")
+    })
+    .resolve::<ThrowRuntimeExAndDefault>();
 }
 
 // ── Test JNI exports ────────────────────────────────────────────────
-//
+
 // Each function follows the JNI naming convention:
 //   Java_com_nonpolynomial_btleplug_test_NativeTests_<methodName>
 
 macro_rules! jni_test {
     ($jni_name:ident, $test_fn:path) => {
         #[unsafe(no_mangle)]
-        pub extern "system" fn $jni_name(env: JNIEnv, _class: JClass) {
-            run_test(&env, stringify!($test_fn), $test_fn());
+        pub extern "system" fn $jni_name(mut env: EnvUnowned, _class: JClass) {
+            env.with_env(|env| {
+                run_test(env, stringify!($test_fn), $test_fn());
+                Ok::<_, jni::errors::Error>(())
+            })
+            .resolve::<ThrowRuntimeExAndDefault>();
         }
     };
 }
+
+jni_test!(
+    Java_com_nonpolynomial_btleplug_test_NativeTests_testAdapterAddress,
+    test_cases::test_adapter_address
+);
 
 jni_test!(
     Java_com_nonpolynomial_btleplug_test_NativeTests_testDiscoverPeripheralByName,
@@ -136,6 +160,18 @@ jni_test!(
     test_cases::test_advertisement_services
 );
 jni_test!(
+    Java_com_nonpolynomial_btleplug_test_NativeTests_testAdvertisementServiceData128bit,
+    test_cases::test_advertisement_service_data_128bit
+);
+jni_test!(
+    Java_com_nonpolynomial_btleplug_test_NativeTests_testRetrievePeripheralsNotSupported,
+    test_cases::test_retrieve_peripherals_not_supported
+);
+jni_test!(
+    Java_com_nonpolynomial_btleplug_test_NativeTests_testAddPeripheralByAddress,
+    test_cases::test_add_peripheral_by_address
+);
+jni_test!(
     Java_com_nonpolynomial_btleplug_test_NativeTests_testConnectAndDisconnect,
     test_cases::test_connect_and_disconnect
 );
@@ -146,6 +182,10 @@ jni_test!(
 jni_test!(
     Java_com_nonpolynomial_btleplug_test_NativeTests_testPeripheralTriggeredDisconnect,
     test_cases::test_peripheral_triggered_disconnect
+);
+jni_test!(
+    Java_com_nonpolynomial_btleplug_test_NativeTests_testReconnectAfterPeripheralTriggeredDisconnect,
+    test_cases::test_reconnect_after_peripheral_triggered_disconnect
 );
 jni_test!(
     Java_com_nonpolynomial_btleplug_test_NativeTests_testReadStaticValue,
@@ -196,6 +236,14 @@ jni_test!(
     test_cases::test_configurable_notification_payload
 );
 jni_test!(
+    Java_com_nonpolynomial_btleplug_test_NativeTests_testResubscribeDoesNotDuplicateNotifications,
+    test_cases::test_resubscribe_does_not_duplicate_notifications
+);
+jni_test!(
+    Java_com_nonpolynomial_btleplug_test_NativeTests_testMtuSizedNotificationPayload,
+    test_cases::test_mtu_sized_notification_payload
+);
+jni_test!(
     Java_com_nonpolynomial_btleplug_test_NativeTests_testReadOnlyDescriptor,
     test_cases::test_read_only_descriptor
 );
@@ -208,8 +256,8 @@ jni_test!(
     test_cases::test_descriptor_discovery
 );
 jni_test!(
-    Java_com_nonpolynomial_btleplug_test_NativeTests_testMtuAfterConnection,
-    test_cases::test_mtu_after_connection
+    Java_com_nonpolynomial_btleplug_test_NativeTests_testMtuAfterServiceDiscovery,
+    test_cases::test_mtu_after_service_discovery
 );
 jni_test!(
     Java_com_nonpolynomial_btleplug_test_NativeTests_testReadRssi,
@@ -226,4 +274,32 @@ jni_test!(
 jni_test!(
     Java_com_nonpolynomial_btleplug_test_NativeTests_testRequestConnectionParameters,
     test_cases::test_request_connection_parameters
+);
+jni_test!(
+    Java_com_nonpolynomial_btleplug_test_NativeTests_testConcurrentConnectAndDiscover,
+    test_cases::test_concurrent_connect_and_discover
+);
+jni_test!(
+    Java_com_nonpolynomial_btleplug_test_NativeTests_testConcurrentOperationsSameService,
+    test_cases::test_concurrent_operations_same_service
+);
+jni_test!(
+    Java_com_nonpolynomial_btleplug_test_NativeTests_testDiscoverServicesDuringRead,
+    test_cases::test_discover_services_during_read
+);
+jni_test!(
+    Java_com_nonpolynomial_btleplug_test_NativeTests_testOperationsAcrossPeripheralTriggeredDisconnect,
+    test_cases::test_operations_across_peripheral_triggered_disconnect
+);
+jni_test!(
+    Java_com_nonpolynomial_btleplug_test_NativeTests_testGattErrorStatusIsReported,
+    test_cases::test_gatt_error_status_is_reported
+);
+jni_test!(
+    Java_com_nonpolynomial_btleplug_test_NativeTests_testRefusedSubscribeReturnsError,
+    test_cases::test_refused_subscribe_returns_error
+);
+jni_test!(
+    Java_com_nonpolynomial_btleplug_test_NativeTests_testDiscoveryWithIncludedService,
+    test_cases::test_discovery_with_included_service
 );

@@ -62,6 +62,9 @@ class BleIntegrationTest {
         }
     }
 
+    // ── Adapter capabilities ────────────────────────────────────────
+    @Test fun testAdapterAddress() = NativeTests.testAdapterAddress()
+
     // ── Discovery ───────────────────────────────────────────────────
     @Test fun testDiscoverPeripheralByName() = NativeTests.testDiscoverPeripheralByName()
     @Test fun testDiscoverServices() = NativeTests.testDiscoverServices()
@@ -69,11 +72,17 @@ class BleIntegrationTest {
     @Test fun testScanFilterByServiceUuid() = NativeTests.testScanFilterByServiceUuid()
     @Test fun testAdvertisementManufacturerData() = NativeTests.testAdvertisementManufacturerData()
     @Test fun testAdvertisementServices() = NativeTests.testAdvertisementServices()
+    @Test fun testAdvertisementServiceData128bit() = NativeTests.testAdvertisementServiceData128bit()
+
+    // ── Retrieval ────────────────────────────────────────────────────
+    @Test fun testRetrievePeripheralsNotSupported() = NativeTests.testRetrievePeripheralsNotSupported()
+    @Test fun testAddPeripheralByAddress() = NativeTests.testAddPeripheralByAddress()
 
     // ── Connection ──────────────────────────────────────────────────
     @Test fun testConnectAndDisconnect() = NativeTests.testConnectAndDisconnect()
     @Test fun testReconnectAfterDisconnect() = NativeTests.testReconnectAfterDisconnect()
     @Test fun testPeripheralTriggeredDisconnect() = NativeTests.testPeripheralTriggeredDisconnect()
+    @Test fun testReconnectAfterPeripheralTriggeredDisconnect() = NativeTests.testReconnectAfterPeripheralTriggeredDisconnect()
 
     // ── Read/Write ──────────────────────────────────────────────────
     @Test fun testReadStaticValue() = NativeTests.testReadStaticValue()
@@ -90,6 +99,8 @@ class BleIntegrationTest {
     @Test fun testSubscribeAndReceiveIndications() = NativeTests.testSubscribeAndReceiveIndications()
     @Test fun testUnsubscribeStopsNotifications() = NativeTests.testUnsubscribeStopsNotifications()
     @Test fun testConfigurableNotificationPayload() = NativeTests.testConfigurableNotificationPayload()
+    @Test fun testResubscribeDoesNotDuplicateNotifications() = NativeTests.testResubscribeDoesNotDuplicateNotifications()
+    @Test fun testMtuSizedNotificationPayload() = NativeTests.testMtuSizedNotificationPayload()
 
     // ── Descriptors ─────────────────────────────────────────────────
     @Test fun testReadOnlyDescriptor() = NativeTests.testReadOnlyDescriptor()
@@ -97,9 +108,22 @@ class BleIntegrationTest {
     @Test fun testDescriptorDiscovery() = NativeTests.testDescriptorDiscovery()
 
     // ── Device Info ─────────────────────────────────────────────────
-    @Test fun testMtuAfterConnection() = NativeTests.testMtuAfterConnection()
+    @Test fun testMtuAfterServiceDiscovery() = NativeTests.testMtuAfterServiceDiscovery()
     @Test fun testReadRssi() = NativeTests.testReadRssi()
     @Test fun testPropertiesContainPeripheralInfo() = NativeTests.testPropertiesContainPeripheralInfo()
     @Test fun testConnectionParameters() = NativeTests.testConnectionParameters()
     @Test fun testRequestConnectionParameters() = NativeTests.testRequestConnectionParameters()
+
+    // ── Concurrency ─────────────────────────────────────────────────
+    @Test fun testConcurrentConnectAndDiscover() = NativeTests.testConcurrentConnectAndDiscover()
+    @Test fun testConcurrentOperationsSameService() = NativeTests.testConcurrentOperationsSameService()
+    @Test fun testDiscoverServicesDuringRead() = NativeTests.testDiscoverServicesDuringRead()
+    @Test fun testOperationsAcrossPeripheralTriggeredDisconnect() = NativeTests.testOperationsAcrossPeripheralTriggeredDisconnect()
+
+    // ── GATT errors ──────────────────────────────────────────────────
+    @Test fun testGattErrorStatusIsReported() = NativeTests.testGattErrorStatusIsReported()
+    @Test fun testRefusedSubscribeReturnsError() = NativeTests.testRefusedSubscribeReturnsError()
+
+    // ── GATT profile structure ───────────────────────────────────────
+    @Test fun testDiscoveryWithIncludedService() = NativeTests.testDiscoveryWithIncludedService()
 }

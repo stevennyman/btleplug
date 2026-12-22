@@ -52,6 +52,7 @@ support.
 | └ Discover Manufacturer Data          | X       | X           | X     | X       |
 | └ Discover Service Data               | X       | X           | X     | X       |
 | └ Discover MAC address                | X       |             | X     | X       |
+| Retrieve local adapter address         | X       |             | X     |         |
 | GATT Server Connect                   | X       | X           | X     | X       |
 | GATT Server Connect Event             | X       | X           | X     | X       |
 | GATT Server Disconnect                | X       | X           | X     | X       |
@@ -73,6 +74,8 @@ support.
 ### Platform Caveats
 
 #### Scan Filtering on Linux (BlueZ)
+
+The `Central::adapter_address()` API retrieves a local Bluetooth adapter address only where the platform exposes one (currently Linux and Windows). CoreBluetooth and ordinary Android applications return `Ok(None)` because their public APIs provide opaque or privacy-restricted adapter identities. This address is distinct from a discovered peripheral address; `PeripheralId` remains the portable identity for adapters' peripherals.
 
 The `ScanFilter` passed to `start_scan()` behaves differently on Linux than
 other platforms. btleplug forwards service UUID filters to BlueZ, but BlueZ
@@ -111,7 +114,15 @@ Privacy_ → _Privacy_ → _Bluetooth_, clicking the '+' button, and selecting
 Due to requiring a hybrid Rust/Java build, btleplug for Android requires a somewhat complicated
 setup.
 
+The Android library and its test application require Android API 24 (Android 7.0) or newer. This is
+because the JNI support classes use Java functional interfaces introduced in API 24. Applications
+that need to support API 23 must use a compatible btleplug release or provide a redesigned JNI
+interface; core library desugaring is not enabled by btleplug and would also need to be configured
+by the consuming application.
+
 There is now a build script at `./scripts/build-java.sh` for building the java portion of the library on linux or macOS. This can also be used as a guide for manual building if need be.
+
+Call `btleplug::platform::init` from a thread whose context class loader sees the application's classes. Threads that entered native code from Java already do. A thread attached from native code must first set its context class loader to the application's, such as `Context.getClassLoader()`.
 
 If your app uses Proguard/R8 with `minifyEnabled true`, you must add keep rules for btleplug's
 Java classes. All of btleplug's Java code (including vendored jni-utils classes) is only accessed
@@ -179,24 +190,14 @@ btleplug includes integration tests that exercise real BLE operations against a 
 
 **Quick start with hardware:**
 
+See `test-peripheral/README.md` for the one-time pinned-workspace setup (`uv`, `west`, the Zephyr SDK). Once that's done:
+
 ```bash
-# Flash the nRF52840 DK (one-time setup)
+# Flash the nRF52840 DK (.venv activated)
 cd test-peripheral/zephyr
-west build -b nrf52840dk/nrf52840 && west flash
+west build -b nrf52840dk/nrf52840 --pristine && west flash --runner nrfjprog
 
 # Run integration tests
-cargo test --test '*' -- --ignored
-```
-
-**Quick start with a virtual peripheral (requires USB BLE dongle):**
-
-```bash
-# Start the Bumble virtual peripheral
-cd test-peripheral/bumble
-pip install -r requirements.txt
-./run.sh usb:0  # transport argument may vary; see Bumble docs
-
-# In another terminal, run integration tests
 cargo test --test '*' -- --ignored
 ```
 
