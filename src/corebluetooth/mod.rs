@@ -12,4 +12,6 @@ mod future;
 mod internal;
 pub mod manager;
 pub mod peripheral;
+#[cfg(target_os = "macos")]
+mod power;
 mod utils;

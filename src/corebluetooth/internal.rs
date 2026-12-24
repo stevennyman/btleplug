@@ -39,7 +39,7 @@ use objc2_core_bluetooth::{
 };
 use objc2_foundation::{NSArray, NSData, NSMutableDictionary, NSNumber, NSString, NSUUID};
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     ffi::{CString, c_void},
     fmt::{self, Debug, Formatter},
     future::Future,
@@ -956,6 +956,12 @@ struct CoreBluetoothInternal {
     // ClearPeripherals are processed, so we drop them instead of re-adding a
     // peripheral or reporting stale advertisement data.
     scanning: bool,
+    #[cfg(target_os = "macos")]
+    _power_listener: Option<super::power::PowerNotificationListener>,
+    #[cfg(target_os = "macos")]
+    sleep_disconnects: HashSet<Uuid>,
+    #[cfg(target_os = "macos")]
+    sleep_ack: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl Debug for CoreBluetoothInternal {
@@ -1053,6 +1059,10 @@ pub enum CoreBluetoothMessage {
     ClearPeripherals {
         future: CoreBluetoothReplyStateShared,
     },
+    #[cfg(target_os = "macos")]
+    PrepareForSleep {
+        ack: std::sync::mpsc::Sender<()>,
+    },
 }
 
 #[derive(Debug)]
@@ -1123,6 +1133,12 @@ impl CoreBluetoothInternal {
             message_receiver: message_receiver.fuse(),
             delegate,
             scanning: false,
+            #[cfg(target_os = "macos")]
+            _power_listener: None,
+            #[cfg(target_os = "macos")]
+            sleep_disconnects: HashSet::new(),
+            #[cfg(target_os = "macos")]
+            sleep_ack: None,
         }
     }
 
@@ -1380,6 +1396,31 @@ impl CoreBluetoothInternal {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn prepare_for_sleep(&mut self, ack: std::sync::mpsc::Sender<()>) {
+        self.sleep_disconnects.clear();
+        self.sleep_ack = Some(ack);
+        for (uuid, peripheral) in &self.peripherals {
+            if unsafe { peripheral.peripheral.state() } != CBPeripheralState::Disconnected {
+                unsafe {
+                    self.manager
+                        .cancelPeripheralConnection(&peripheral.peripheral)
+                };
+                self.sleep_disconnects.insert(*uuid);
+            }
+        }
+        self.complete_sleep_ack_if_ready();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn complete_sleep_ack_if_ready(&mut self) {
+        if self.sleep_disconnects.is_empty()
+            && let Some(ack) = self.sleep_ack.take()
+        {
+            let _ = ack.send(());
+        }
+    }
+
     async fn on_adapter_powered_off(&mut self) {
         warn!("Adapter powered off, canceling all pending operations");
         self.scanning = false;
@@ -1415,6 +1456,11 @@ impl CoreBluetoothInternal {
                             .connectPeripheral_options(&peripheral.peripheral, None)
                     };
                 }
+                #[cfg(target_os = "macos")]
+                {
+                    self.sleep_disconnects.remove(&peripheral_uuid);
+                    self.complete_sleep_ack_if_ready();
+                }
                 return;
             }
             if let Err(e) = peripheral
@@ -1432,6 +1478,11 @@ impl CoreBluetoothInternal {
                 uuid: peripheral_uuid,
             })
             .await;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.sleep_disconnects.remove(&peripheral_uuid);
+            self.complete_sleep_ack_if_ready();
         }
     }
 
@@ -1980,6 +2031,11 @@ impl CoreBluetoothInternal {
                     CentralDelegateEvent::DidUpdateState{state} => {
                         if state == CBManagerState::PoweredOff {
                             self.on_adapter_powered_off().await;
+                            #[cfg(target_os = "macos")]
+                            {
+                                self.sleep_disconnects.clear();
+                                self.complete_sleep_ack_if_ready();
+                            }
                         }
                         self.dispatch_event(CoreBluetoothEvent::DidUpdateState{state}).await
                     }
@@ -2140,6 +2196,10 @@ impl CoreBluetoothInternal {
                         };
                         self.dispatch_reply_event(event, future).await;
                     }
+                    #[cfg(target_os = "macos")]
+                    CoreBluetoothMessage::PrepareForSleep { ack } => {
+                        self.prepare_for_sleep(ack);
+                    }
                 };
             }
         }
@@ -2244,11 +2304,17 @@ pub fn run_corebluetooth_thread(
         trace!("Authorization status {:?}", authorization);
     }
     let (sender, receiver) = mpsc::channel::<CoreBluetoothMessage>(256);
+    #[cfg(target_os = "macos")]
+    let power_sender = sender.clone();
     // CoreBluetoothInternal is !Send, so we need to keep it on a single thread.
     thread::spawn(move || {
         let runtime = runtime::Builder::new_current_thread().build().unwrap();
         runtime.block_on(async move {
             let mut cbi = CoreBluetoothInternal::new(receiver, event_sender);
+            #[cfg(target_os = "macos")]
+            {
+                cbi._power_listener = super::power::PowerNotificationListener::start(power_sender);
+            }
             // The adapter's event task and peripheral map hold message senders
             // for as long as this thread runs, so the message channel never
             // closes on its own. Stop when the last `KeepAlive` is dropped.
